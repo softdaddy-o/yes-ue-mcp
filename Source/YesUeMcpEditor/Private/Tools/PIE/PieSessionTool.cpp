@@ -15,9 +15,48 @@
 #include "Misc/Guid.h"
 #include "EngineUtils.h"
 
+// 静态成员初始化
+bool UPieSessionTool::bPIETransitioning = false;
+FDelegateHandle UPieSessionTool::PIEStartedHandle;
+FDelegateHandle UPieSessionTool::PIEEndedHandle;
+
+void UPieSessionTool::RegisterPIECallbacks()
+{
+	// 避免重复注册
+	UnregisterPIECallbacks();
+
+	// PIE 启动完成回调：世界已完全创建，清除过渡标志
+	PIEStartedHandle = FEditorDelegates::PostPIEStarted.AddLambda([](bool bIsSimulating)
+	{
+		UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: PIE started callback - clearing transition flag"));
+		bPIETransitioning = false;
+	});
+
+	// PIE 结束完成回调：世界已完全销毁，清除过渡标志
+	PIEEndedHandle = FEditorDelegates::EndPIE.AddLambda([](bool bIsSimulating)
+	{
+		UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: PIE ended callback - clearing transition flag"));
+		bPIETransitioning = false;
+	});
+}
+
+void UPieSessionTool::UnregisterPIECallbacks()
+{
+	if (PIEStartedHandle.IsValid())
+	{
+		FEditorDelegates::PostPIEStarted.Remove(PIEStartedHandle);
+		PIEStartedHandle.Reset();
+	}
+	if (PIEEndedHandle.IsValid())
+	{
+		FEditorDelegates::EndPIE.Remove(PIEEndedHandle);
+		PIEEndedHandle.Reset();
+	}
+}
+
 FString UPieSessionTool::GetToolDescription() const
 {
-	return TEXT("Control PIE (Play-In-Editor) sessions. Actions: 'start', 'stop', 'pause', 'resume', 'get-state', 'wait-for' (wait until condition met).");
+	return TEXT("Control PIE (Play-In-Editor) sessions. Actions: 'start', 'stop', 'pause', 'resume', 'get-state', 'wait-for' (non-blocking single check of condition, client polls).");
 }
 
 TMap<FString, FMcpSchemaProperty> UPieSessionTool::GetInputSchema() const
@@ -26,7 +65,7 @@ TMap<FString, FMcpSchemaProperty> UPieSessionTool::GetInputSchema() const
 
 	FMcpSchemaProperty Action;
 	Action.Type = TEXT("string");
-	Action.Description = TEXT("Action: 'start', 'stop', 'pause', 'resume', 'get-state', or 'wait-for'");
+	Action.Description = TEXT("Action: 'start', 'stop', 'pause', 'resume', 'get-state', or 'wait-for'. Note: start/stop/wait-for are non-blocking (fire-and-forget), use get-state to poll.");
 	Action.bRequired = true;
 	Schema.Add(TEXT("action"), Action);
 
@@ -79,17 +118,7 @@ TMap<FString, FMcpSchemaProperty> UPieSessionTool::GetInputSchema() const
 	ExpectedValue.bRequired = false;
 	Schema.Add(TEXT("expected"), ExpectedValue);
 
-	FMcpSchemaProperty WaitTimeout;
-	WaitTimeout.Type = TEXT("number");
-	WaitTimeout.Description = TEXT("[wait-for] Timeout in seconds (default: 10)");
-	WaitTimeout.bRequired = false;
-	Schema.Add(TEXT("wait_timeout"), WaitTimeout);
-
-	FMcpSchemaProperty PollInterval;
-	PollInterval.Type = TEXT("number");
-	PollInterval.Description = TEXT("[wait-for] Poll interval in seconds (default: 0.1)");
-	PollInterval.bRequired = false;
-	Schema.Add(TEXT("poll_interval"), PollInterval);
+	// wait_timeout 和 poll_interval 已移除：wait-for 现在是非阻塞的单次检查，客户端自行轮询并控制超时和间隔。
 
 	return Schema;
 }
@@ -186,47 +215,21 @@ FMcpToolResult UPieSessionTool::ExecuteStart(const TSharedPtr<FJsonObject>& Argu
 		}
 	}
 
+	// 设置 PIE 过渡标志并注册回调
+	bPIETransitioning = true;
+	RegisterPIECallbacks();
+
 	GEditor->RequestPlaySession(Params);
 
-	if (!WaitForPIEReady(Timeout))
-	{
-		return FMcpToolResult::Error(FString::Printf(TEXT("PIE did not start within %.0f seconds"), Timeout));
-	}
-
-	UWorld* PIEWorld = GetPIEWorld();
-	if (!PIEWorld)
-	{
-		return FMcpToolResult::Error(TEXT("PIE started but could not find PIE world"));
-	}
-
-	// Get player info
-	TArray<double> PlayerStartLocation = {0, 0, 0};
-	TArray<AActor*> PlayerStarts;
-	UGameplayStatics::GetAllActorsOfClass(PIEWorld, APlayerStart::StaticClass(), PlayerStarts);
-	if (PlayerStarts.Num() > 0)
-	{
-		FVector Loc = PlayerStarts[0]->GetActorLocation();
-		PlayerStartLocation = {Loc.X, Loc.Y, Loc.Z};
-	}
-
-	APlayerController* PC = PIEWorld->GetFirstPlayerController();
-	FString PlayerPawnName = PC && PC->GetPawn() ? PC->GetPawn()->GetName() : TEXT("None");
-
+	// Fire-and-forget：立即返回，不阻塞 GameThread 等待 PIE 就绪。
+	// 客户端应通过 get-state action 轮询 PIE 状态直到 state 变为 "running"。
 	TSharedPtr<FJsonObject> Result = MakeShareable(new FJsonObject);
 	Result->SetBoolField(TEXT("success"), true);
 	Result->SetStringField(TEXT("session_id"), GenerateSessionId());
-	Result->SetStringField(TEXT("world_name"), PIEWorld->GetName());
-	Result->SetStringField(TEXT("state"), TEXT("running"));
-	Result->SetStringField(TEXT("player_pawn"), PlayerPawnName);
+	Result->SetStringField(TEXT("state"), TEXT("starting"));
+	Result->SetStringField(TEXT("message"), TEXT("PIE start requested. Use get-state action to poll until state becomes 'running'. Other tools that access PIE world will be blocked until PIE is ready."));
 
-	TArray<TSharedPtr<FJsonValue>> StartLocArray;
-	for (double Val : PlayerStartLocation)
-	{
-		StartLocArray.Add(MakeShareable(new FJsonValueNumber(Val)));
-	}
-	Result->SetArrayField(TEXT("player_start"), StartLocArray);
-
-	UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: Started (world=%s)"), *PIEWorld->GetName());
+	UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: Start requested (mode=%s), transition flag set"), *Mode);
 	return FMcpToolResult::Json(Result);
 }
 
@@ -240,24 +243,20 @@ FMcpToolResult UPieSessionTool::ExecuteStop(const TSharedPtr<FJsonObject>& Argum
 		return FMcpToolResult::Json(Result);
 	}
 
+	// 设置 PIE 过渡标志并注册回调
+	bPIETransitioning = true;
+	RegisterPIECallbacks();
+
 	GEditor->RequestEndPlayMap();
 
-	const double WaitStart = FPlatformTime::Seconds();
-	while (GEditor->IsPlaySessionInProgress() && (FPlatformTime::Seconds() - WaitStart) < 5.0)
-	{
-		FPlatformProcess::Sleep(0.05f);
-	}
-
-	if (GEditor->IsPlaySessionInProgress())
-	{
-		return FMcpToolResult::Error(TEXT("Failed to stop PIE within timeout"));
-	}
-
+	// Fire-and-forget：立即返回，不阻塞 GameThread 等待 PIE 完全停止。
+	// 客户端应通过 get-state action 轮询 PIE 状态直到 state 变为 "not_running"。
 	TSharedPtr<FJsonObject> Result = MakeShareable(new FJsonObject);
 	Result->SetBoolField(TEXT("success"), true);
-	Result->SetStringField(TEXT("state"), TEXT("stopped"));
+	Result->SetStringField(TEXT("state"), TEXT("stopping"));
+	Result->SetStringField(TEXT("message"), TEXT("PIE stop requested. Use get-state action to poll until state becomes 'not_running'. Other tools that access PIE world will be blocked until PIE cleanup completes."));
 
-	UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: Stopped"));
+	UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: Stop requested, transition flag set"));
 	return FMcpToolResult::Json(Result);
 }
 
@@ -400,25 +399,9 @@ UWorld* UPieSessionTool::GetPIEWorld() const
 	return nullptr;
 }
 
-bool UPieSessionTool::WaitForPIEReady(float TimeoutSeconds) const
-{
-	const double EndTime = FPlatformTime::Seconds() + TimeoutSeconds;
-
-	while (FPlatformTime::Seconds() < EndTime)
-	{
-		FPlatformProcess::Sleep(0.1f);
-
-		if (GEditor->IsPlaySessionInProgress())
-		{
-			UWorld* PIEWorld = GetPIEWorld();
-			if (PIEWorld && PIEWorld->GetFirstPlayerController())
-			{
-				return true;
-			}
-		}
-	}
-	return false;
-}
+// WaitForPIEReady 已移除：该函数在 GameThread 上使用 while+Sleep 阻塞循环，
+// 会导致编辑器卡死。ExecuteStart 已改为 Fire-and-forget 模式，不再需要此函数。
+// 客户端应通过 get-state action 轮询 PIE 状态。
 
 TSharedPtr<FJsonObject> UPieSessionTool::GetWorldInfo(UWorld* PIEWorld) const
 {
@@ -472,6 +455,10 @@ TArray<TSharedPtr<FJsonValue>> UPieSessionTool::GetPlayersInfo(UWorld* PIEWorld)
 
 FMcpToolResult UPieSessionTool::ExecuteWaitFor(const TSharedPtr<FJsonObject>& Arguments)
 {
+	// Non-blocking 实现：只执行一次条件检查并立即返回当前状态。
+	// 客户端应自行轮询此 action 直到 condition_met 为 true 或自行判断超时。
+	// 这避免了在 GameThread 上使用 while+Sleep 阻塞循环导致编辑器卡死。
+
 	if (!GEditor->IsPlaySessionInProgress())
 	{
 		return FMcpToolResult::Error(TEXT("No PIE session running"));
@@ -486,8 +473,6 @@ FMcpToolResult UPieSessionTool::ExecuteWaitFor(const TSharedPtr<FJsonObject>& Ar
 	FString ActorName = GetStringArgOrDefault(Arguments, TEXT("actor_name"));
 	FString PropertyName = GetStringArgOrDefault(Arguments, TEXT("property"));
 	FString Operator = GetStringArgOrDefault(Arguments, TEXT("operator"), TEXT("equals"));
-	float WaitTimeout = GetFloatArgOrDefault(Arguments, TEXT("wait_timeout"), 10.0f);
-	float PollInterval = GetFloatArgOrDefault(Arguments, TEXT("poll_interval"), 0.1f);
 
 	if (ActorName.IsEmpty())
 	{
@@ -505,113 +490,46 @@ FMcpToolResult UPieSessionTool::ExecuteWaitFor(const TSharedPtr<FJsonObject>& Ar
 		return FMcpToolResult::Error(TEXT("expected value is required for wait-for action"));
 	}
 
-	UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: Waiting for %s.%s %s ..."),
-		*ActorName, *PropertyName, *Operator);
-
-	const double StartTime = FPlatformTime::Seconds();
-	const double EndTime = StartTime + WaitTimeout;
-	bool bConditionMet = false;
+	TSharedPtr<FJsonObject> Result = MakeShareable(new FJsonObject);
 	TSharedPtr<FJsonValue> ActualValue;
+	bool bConditionMet = false;
 
-	while (FPlatformTime::Seconds() < EndTime)
+	// 查找 Actor
+	AActor* Actor = FindActorByName(PIEWorld, ActorName);
+	if (!Actor)
 	{
-		// Check if PIE is still running
-		if (!GEditor->IsPlaySessionInProgress())
-		{
-			return FMcpToolResult::Error(TEXT("PIE session ended while waiting"));
-		}
-
-		// Find actor
-		AActor* Actor = FindActorByName(PIEWorld, ActorName);
-		if (!Actor)
-		{
-			// Actor might not exist yet, keep waiting
-			FPlatformProcess::Sleep(PollInterval);
-			continue;
-		}
-
-		// Get property value
-		ActualValue = GetActorProperty(Actor, PropertyName);
-		if (!ActualValue.IsValid())
-		{
-			FPlatformProcess::Sleep(PollInterval);
-			continue;
-		}
-
-		// Compare values
-		bool bMatch = false;
-		if (Operator == TEXT("equals") || Operator == TEXT("eq") || Operator == TEXT("=="))
-		{
-			// Compare based on type
-			if (ActualValue->Type == EJson::Boolean && ExpectedJson->Type == EJson::Boolean)
-			{
-				bMatch = ActualValue->AsBool() == ExpectedJson->AsBool();
-			}
-			else if (ActualValue->Type == EJson::Number && ExpectedJson->Type == EJson::Number)
-			{
-				bMatch = FMath::IsNearlyEqual(ActualValue->AsNumber(), ExpectedJson->AsNumber(), 0.001);
-			}
-			else if (ActualValue->Type == EJson::String && ExpectedJson->Type == EJson::String)
-			{
-				bMatch = ActualValue->AsString().Equals(ExpectedJson->AsString(), ESearchCase::IgnoreCase);
-			}
-			else
-			{
-				// Fallback: compare as strings
-				bMatch = ActualValue->AsString().Equals(ExpectedJson->AsString());
-			}
-		}
-		else if (Operator == TEXT("not_equals") || Operator == TEXT("ne") || Operator == TEXT("!="))
-		{
-			if (ActualValue->Type == EJson::Boolean && ExpectedJson->Type == EJson::Boolean)
-			{
-				bMatch = ActualValue->AsBool() != ExpectedJson->AsBool();
-			}
-			else if (ActualValue->Type == EJson::Number && ExpectedJson->Type == EJson::Number)
-			{
-				bMatch = !FMath::IsNearlyEqual(ActualValue->AsNumber(), ExpectedJson->AsNumber(), 0.001);
-			}
-			else
-			{
-				bMatch = !ActualValue->AsString().Equals(ExpectedJson->AsString());
-			}
-		}
-		else if (Operator == TEXT("less_than") || Operator == TEXT("lt") || Operator == TEXT("<"))
-		{
-			bMatch = ActualValue->AsNumber() < ExpectedJson->AsNumber();
-		}
-		else if (Operator == TEXT("greater_than") || Operator == TEXT("gt") || Operator == TEXT(">"))
-		{
-			bMatch = ActualValue->AsNumber() > ExpectedJson->AsNumber();
-		}
-		else if (Operator == TEXT("less_equal") || Operator == TEXT("le") || Operator == TEXT("<="))
-		{
-			bMatch = ActualValue->AsNumber() <= ExpectedJson->AsNumber();
-		}
-		else if (Operator == TEXT("greater_equal") || Operator == TEXT("ge") || Operator == TEXT(">="))
-		{
-			bMatch = ActualValue->AsNumber() >= ExpectedJson->AsNumber();
-		}
-		else if (Operator == TEXT("contains"))
-		{
-			bMatch = ActualValue->AsString().Contains(ExpectedJson->AsString());
-		}
-
-		if (bMatch)
-		{
-			bConditionMet = true;
-			break;
-		}
-
-		FPlatformProcess::Sleep(PollInterval);
+		// Actor 尚未存在，返回 not_found 状态，客户端可继续轮询
+		Result->SetBoolField(TEXT("success"), true);
+		Result->SetBoolField(TEXT("condition_met"), false);
+		Result->SetStringField(TEXT("status"), TEXT("actor_not_found"));
+		Result->SetStringField(TEXT("message"), FString::Printf(TEXT("Actor '%s' not found yet. Poll again to retry."), *ActorName));
+		return FMcpToolResult::Json(Result);
 	}
 
-	double WaitTime = FPlatformTime::Seconds() - StartTime;
+	// 获取属性值
+	ActualValue = GetActorProperty(Actor, PropertyName);
+	if (!ActualValue.IsValid())
+	{
+		Result->SetBoolField(TEXT("success"), true);
+		Result->SetBoolField(TEXT("condition_met"), false);
+		Result->SetStringField(TEXT("status"), TEXT("property_not_found"));
+		Result->SetStringField(TEXT("message"), FString::Printf(TEXT("Property '%s' not found on actor '%s'. Poll again to retry."), *PropertyName, *ActorName));
+		return FMcpToolResult::Json(Result);
+	}
 
-	TSharedPtr<FJsonObject> Result = MakeShareable(new FJsonObject);
-	Result->SetBoolField(TEXT("success"), bConditionMet);
+	// 比较值（单次检查）
+	bool bMatch = CompareJsonValues(ActualValue, ExpectedJson, Operator);
+
+	if (bMatch)
+	{
+		bConditionMet = true;
+		UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: wait-for condition met (%s.%s %s)"),
+			*ActorName, *PropertyName, *Operator);
+	}
+
+	Result->SetBoolField(TEXT("success"), true);
 	Result->SetBoolField(TEXT("condition_met"), bConditionMet);
-	Result->SetNumberField(TEXT("wait_time_seconds"), WaitTime);
+	Result->SetStringField(TEXT("status"), bConditionMet ? TEXT("condition_met") : TEXT("pending"));
 
 	if (ActualValue.IsValid())
 	{
@@ -620,12 +538,7 @@ FMcpToolResult UPieSessionTool::ExecuteWaitFor(const TSharedPtr<FJsonObject>& Ar
 
 	if (!bConditionMet)
 	{
-		Result->SetStringField(TEXT("message"), FString::Printf(TEXT("Timeout after %.1f seconds"), WaitTime));
-		UE_LOG(LogYesUeMcp, Warning, TEXT("pie-session: wait-for timed out after %.1fs"), WaitTime);
-	}
-	else
-	{
-		UE_LOG(LogYesUeMcp, Log, TEXT("pie-session: wait-for condition met in %.1fs"), WaitTime);
+		Result->SetStringField(TEXT("message"), TEXT("Condition not met yet. Poll again to retry."));
 	}
 
 	return FMcpToolResult::Json(Result);
@@ -680,4 +593,69 @@ TSharedPtr<FJsonValue> UPieSessionTool::GetActorProperty(AActor* Actor, const FS
 	FString ExportedText;
 	Property->ExportTextItem_Direct(ExportedText, ValuePtr, nullptr, nullptr, PPF_None);
 	return MakeShareable(new FJsonValueString(ExportedText));
+}
+
+bool UPieSessionTool::CompareJsonValues(const TSharedPtr<FJsonValue>& ActualValue, const TSharedPtr<FJsonValue>& ExpectedJson, const FString& Operator) const
+{
+	if (!ActualValue.IsValid() || !ExpectedJson.IsValid())
+	{
+		return false;
+	}
+
+	if (Operator == TEXT("equals") || Operator == TEXT("eq") || Operator == TEXT("=="))
+	{
+		if (ActualValue->Type == EJson::Boolean && ExpectedJson->Type == EJson::Boolean)
+		{
+			return ActualValue->AsBool() == ExpectedJson->AsBool();
+		}
+		else if (ActualValue->Type == EJson::Number && ExpectedJson->Type == EJson::Number)
+		{
+			return FMath::IsNearlyEqual(ActualValue->AsNumber(), ExpectedJson->AsNumber(), 0.001);
+		}
+		else if (ActualValue->Type == EJson::String && ExpectedJson->Type == EJson::String)
+		{
+			return ActualValue->AsString().Equals(ExpectedJson->AsString(), ESearchCase::IgnoreCase);
+		}
+		else
+		{
+			return ActualValue->AsString().Equals(ExpectedJson->AsString());
+		}
+	}
+	else if (Operator == TEXT("not_equals") || Operator == TEXT("ne") || Operator == TEXT("!="))
+	{
+		if (ActualValue->Type == EJson::Boolean && ExpectedJson->Type == EJson::Boolean)
+		{
+			return ActualValue->AsBool() != ExpectedJson->AsBool();
+		}
+		else if (ActualValue->Type == EJson::Number && ExpectedJson->Type == EJson::Number)
+		{
+			return !FMath::IsNearlyEqual(ActualValue->AsNumber(), ExpectedJson->AsNumber(), 0.001);
+		}
+		else
+		{
+			return !ActualValue->AsString().Equals(ExpectedJson->AsString());
+		}
+	}
+	else if (Operator == TEXT("less_than") || Operator == TEXT("lt") || Operator == TEXT("<"))
+	{
+		return ActualValue->AsNumber() < ExpectedJson->AsNumber();
+	}
+	else if (Operator == TEXT("greater_than") || Operator == TEXT("gt") || Operator == TEXT(">"))
+	{
+		return ActualValue->AsNumber() > ExpectedJson->AsNumber();
+	}
+	else if (Operator == TEXT("less_equal") || Operator == TEXT("le") || Operator == TEXT("<="))
+	{
+		return ActualValue->AsNumber() <= ExpectedJson->AsNumber();
+	}
+	else if (Operator == TEXT("greater_equal") || Operator == TEXT("ge") || Operator == TEXT(">="))
+	{
+		return ActualValue->AsNumber() >= ExpectedJson->AsNumber();
+	}
+	else if (Operator == TEXT("contains"))
+	{
+		return ActualValue->AsString().Contains(ExpectedJson->AsString());
+	}
+
+	return false;
 }
